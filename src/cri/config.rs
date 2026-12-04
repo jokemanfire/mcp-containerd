@@ -107,12 +107,12 @@ fn default_pod_config() -> PodSandboxConfig {
 /// Parse pod metadata from JSON map
 fn parse_pod_metadata(metadata_map: &Map<String, Value>) -> PodSandboxMetadata {
     let mut metadata = default_pod_metadata();
-    
+
     update_if_some!(metadata.name, metadata_map.extract_string("name"));
     update_if_some!(metadata.uid, metadata_map.extract_string("uid"));
     update_if_some!(metadata.namespace, metadata_map.extract_string("namespace"));
     update_if_some!(metadata.attempt, metadata_map.extract_u32("attempt"));
-    
+
     metadata
 }
 
@@ -176,14 +176,18 @@ fn parse_pod_config_from_map(pod_config: &mut PodSandboxConfig, user_config: &Ma
 
     // Handle basic string fields
     update_if_some!(pod_config.hostname, user_config.extract_string("hostname"));
-    update_if_some!(pod_config.log_directory, user_config.extract_string("log_directory"));
+    update_if_some!(
+        pod_config.log_directory,
+        user_config.extract_string("log_directory")
+    );
 
     // Handle complex typed fields
     if let Some(dns_config) = parse_typed_field::<DnsConfig>(user_config, "dns_config") {
         pod_config.dns_config = Some(dns_config);
     }
 
-    if let Some(port_mappings) = parse_typed_field::<Vec<PortMapping>>(user_config, "port_mappings") {
+    if let Some(port_mappings) = parse_typed_field::<Vec<PortMapping>>(user_config, "port_mappings")
+    {
         pod_config.port_mappings = port_mappings;
     }
 
@@ -191,13 +195,21 @@ fn parse_pod_config_from_map(pod_config: &mut PodSandboxConfig, user_config: &Ma
         pod_config.linux = Some(linux_config);
     }
 
-    if let Some(windows_config) = parse_typed_field::<WindowsPodSandboxConfig>(user_config, "windows") {
+    if let Some(windows_config) =
+        parse_typed_field::<WindowsPodSandboxConfig>(user_config, "windows")
+    {
         pod_config.windows = Some(windows_config);
     }
 
     // Handle labels and annotations
-    extend_if_some!(pod_config.labels, parse_typed_field::<HashMap<String, String>>(user_config, "labels"));
-    extend_if_some!(pod_config.annotations, parse_typed_field::<HashMap<String, String>>(user_config, "annotations"));
+    extend_if_some!(
+        pod_config.labels,
+        parse_typed_field::<HashMap<String, String>>(user_config, "labels")
+    );
+    extend_if_some!(
+        pod_config.annotations,
+        parse_typed_field::<HashMap<String, String>>(user_config, "annotations")
+    );
 }
 
 /// Merge a direct PodSandboxConfig into the default configuration
@@ -283,25 +295,33 @@ fn default_container_config() -> ContainerConfig {
 /// Parse container metadata from JSON map
 fn parse_container_metadata(metadata_map: &Map<String, Value>) -> ContainerMetadata {
     let mut metadata = default_container_metadata();
-    
+
     update_if_some!(metadata.name, metadata_map.extract_string("name"));
     update_if_some!(metadata.attempt, metadata_map.extract_u32("attempt"));
-    
+
     metadata
 }
 
 /// Parse image specification from JSON map
 fn parse_image_spec(image_map: &Map<String, Value>) -> ImageSpec {
     let mut image_spec = default_image_spec();
-    
+
     update_if_some!(image_spec.image, image_map.extract_string("image"));
-    update_if_some!(image_spec.runtime_handler, image_map.extract_string("runtime_handler"));
-    update_if_some!(image_spec.user_specified_image, image_map.extract_string("user_specified_image"));
-    
-    if let Some(annotations) = parse_typed_field::<HashMap<String, String>>(image_map, "annotations") {
+    update_if_some!(
+        image_spec.runtime_handler,
+        image_map.extract_string("runtime_handler")
+    );
+    update_if_some!(
+        image_spec.user_specified_image,
+        image_map.extract_string("user_specified_image")
+    );
+
+    if let Some(annotations) =
+        parse_typed_field::<HashMap<String, String>>(image_map, "annotations")
+    {
         image_spec.annotations = annotations;
     }
-    
+
     image_spec
 }
 
@@ -360,7 +380,10 @@ pub fn parse_container_config(config: Value) -> ContainerConfig {
 }
 
 /// Parse container configuration from a JSON map
-fn parse_container_config_from_map(container_config: &mut ContainerConfig, user_config: &Map<String, Value>) {
+fn parse_container_config_from_map(
+    container_config: &mut ContainerConfig,
+    user_config: &Map<String, Value>,
+) {
     // Handle metadata
     if let Some(metadata_map) = user_config.extract_map("metadata") {
         container_config.metadata = Some(parse_container_metadata(&metadata_map));
@@ -377,12 +400,21 @@ fn parse_container_config_from_map(container_config: &mut ContainerConfig, user_
     }
 
     // Handle basic string fields
-    update_if_some!(container_config.working_dir, user_config.extract_string("working_dir"));
-    update_if_some!(container_config.log_path, user_config.extract_string("log_path"));
+    update_if_some!(
+        container_config.working_dir,
+        user_config.extract_string("working_dir")
+    );
+    update_if_some!(
+        container_config.log_path,
+        user_config.extract_string("log_path")
+    );
 
     // Handle boolean fields
     update_if_some!(container_config.stdin, user_config.extract_bool("stdin"));
-    update_if_some!(container_config.stdin_once, user_config.extract_bool("stdin_once"));
+    update_if_some!(
+        container_config.stdin_once,
+        user_config.extract_bool("stdin_once")
+    );
     update_if_some!(container_config.tty, user_config.extract_bool("tty"));
 
     // Handle vector fields
@@ -415,13 +447,21 @@ fn parse_container_config_from_map(container_config: &mut ContainerConfig, user_
         container_config.linux = Some(linux_config);
     }
 
-    if let Some(windows_config) = parse_typed_field::<WindowsContainerConfig>(user_config, "windows") {
+    if let Some(windows_config) =
+        parse_typed_field::<WindowsContainerConfig>(user_config, "windows")
+    {
         container_config.windows = Some(windows_config);
     }
 
     // Handle labels and annotations
-    extend_if_some!(container_config.labels, parse_typed_field::<HashMap<String, String>>(user_config, "labels"));
-    extend_if_some!(container_config.annotations, parse_typed_field::<HashMap<String, String>>(user_config, "annotations"));
+    extend_if_some!(
+        container_config.labels,
+        parse_typed_field::<HashMap<String, String>>(user_config, "labels")
+    );
+    extend_if_some!(
+        container_config.annotations,
+        parse_typed_field::<HashMap<String, String>>(user_config, "annotations")
+    );
 }
 
 /// Merge a direct ContainerConfig into the default configuration
