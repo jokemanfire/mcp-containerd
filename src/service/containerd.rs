@@ -39,14 +39,13 @@
 use crate::ctr::cmd::CtrCmd;
 use anyhow::Result;
 use rmcp::{
-    handler::server::tool::{Parameters, ToolRouter},
-    model::*,
-    schemars,
-    service::RequestContext,
-    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler,
+    handler::server::tool::ToolRouter, handler::server::wrapper::Parameters, model::*, schemars,
+    service::RequestContext, tool, tool_handler, tool_router, ErrorData as McpError, RoleServer,
+    ServerHandler,
 };
-use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::debug;
 
@@ -244,25 +243,41 @@ type RuntimeClient =
     Arc<Mutex<Option<crate::api::runtime::v1::RuntimeServiceClient<tonic::transport::Channel>>>>;
 type ImageClient =
     Arc<Mutex<Option<crate::api::runtime::v1::ImageServiceClient<tonic::transport::Channel>>>>;
+fn json_error(error: serde_json::Error) -> McpError {
+    McpError::internal_error(
+        format!("failed to serialize containerd response: {error}"),
+        None,
+    )
+}
+
 #[derive(Clone)]
 pub struct Server {
     endpoint: String,
     runtime_client: RuntimeClient,
     image_client: ImageClient,
     binary: String,
+    /// Directory that `get_containerd_logs` may read from. A request is
+    /// canonicalized and must resolve inside this root.
+    log_root: PathBuf,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router]
 impl Server {
-    pub fn new(endpoint: String) -> Self {
+    pub fn new(endpoint: String, log_root: PathBuf) -> Self {
         Self {
             endpoint,
             runtime_client: Arc::new(Mutex::new(None)),
             image_client: Arc::new(Mutex::new(None)),
             binary: "ctr".to_string(),
+            log_root,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Whether both gRPC clients are connected; backs the `/readyz` probe.
+    pub async fn is_connected(&self) -> bool {
+        self.runtime_client.lock().await.is_some() && self.image_client.lock().await.is_some()
     }
 
     /// Helper function to create a CtrCmd instance
@@ -274,12 +289,21 @@ impl Server {
         let socket_path = self
             .endpoint
             .strip_prefix("unix://")
-            .expect("endpoint must start with unix://")
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unsupported containerd endpoint {:?}: expected unix:///path/to/containerd.sock",
+                    self.endpoint
+                )
+            })?
             .to_string();
 
         let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")?
+            .connect_timeout(Duration::from_secs(10))
+            // A hung containerd must fail the tool call instead of pinning the
+            // request forever.
+            .timeout(Duration::from_secs(60))
             .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
-                let socket_path = socket_path.to_string();
+                let socket_path = socket_path.clone();
                 async move { tokio::net::UnixStream::connect(socket_path).await }
             }))
             .await?;
@@ -299,6 +323,24 @@ impl Server {
         }
 
         Ok(())
+    }
+
+    /// Retry `connect` until `timeout` elapses, so a sidecar that starts before
+    /// containerd settles instead of crashing the pod.
+    pub async fn connect_with_retry(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match self.connect().await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    tracing::warn!(%error, "containerd is not ready yet; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
     }
 
     // ================== CTR Tool Functions ==================
@@ -549,23 +591,69 @@ impl Server {
 
     // ================== CRI Tool Functions ==================
 
-    /// This interface may have some security issues, need to be fixed
-    #[tool(description = "Get the containerd log file contents to diagnose runtime issues")]
+    /// Resolve a requested log path inside `log_root`.
+    ///
+    /// The path is canonicalized before the containment check, so `..`,
+    /// absolute paths and symlinks cannot escape the configured root.
+    fn resolve_log_path(&self, requested: &str) -> std::result::Result<PathBuf, String> {
+        const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+        let root = self
+            .log_root
+            .canonicalize()
+            .map_err(|e| format!("log root {} is unusable: {e}", self.log_root.display()))?;
+        let candidate = if requested.is_empty() {
+            return Err("path is required".to_string());
+        } else {
+            let requested = PathBuf::from(requested);
+            if requested.is_absolute() {
+                requested
+            } else {
+                root.join(requested)
+            }
+        };
+        let path = candidate
+            .canonicalize()
+            .map_err(|e| format!("file {requested} is not readable: {e}"))?;
+        if !path.starts_with(&root) {
+            return Err(format!(
+                "file {} is outside the configured log root {}",
+                path.display(),
+                root.display()
+            ));
+        }
+        let metadata = std::fs::metadata(&path)
+            .map_err(|e| format!("file {requested} is not readable: {e}"))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        if metadata.len() > MAX_LOG_BYTES {
+            return Err(format!(
+                "{} is larger than the {MAX_LOG_BYTES}-byte log limit",
+                path.display()
+            ));
+        }
+        Ok(path)
+    }
+
+    #[tool(
+        description = "Read a containerd log file (relative to the configured log root; absolute paths must stay inside it)"
+    )]
     pub async fn get_containerd_logs(
         &self,
         Parameters(GetContainerdLogsParams { path }): Parameters<GetContainerdLogsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let path = path.unwrap_or_default();
-        // check if the file exists
-        if !std::path::Path::new(&path).exists() {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
-                "File {} does not exist",
-                path
-            ))]));
+        let requested = path.unwrap_or_default();
+        let path = match self.resolve_log_path(&requested) {
+            Ok(path) => path,
+            Err(error) => return Ok(CallToolResult::error(vec![Content::text(error)])),
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(content) => Ok(CallToolResult::success(vec![Content::text(content)])),
+            Err(error) => Ok(CallToolResult::error(vec![Content::text(format!(
+                "failed to read {}: {error}",
+                path.display()
+            ))])),
         }
-        // read the file
-        let content = std::fs::read_to_string(path).unwrap();
-        Ok(CallToolResult::success(vec![Content::text(content)]))
     }
 
     #[tool(description = "Reopen target container log")]
@@ -606,7 +694,7 @@ impl Server {
             match crate::cri::runtime::version(&mut client_clone).await {
                 Ok(version_response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&version_response).unwrap(),
+                        serde_json::to_string(&version_response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -632,7 +720,7 @@ impl Server {
             match crate::cri::pod::list_pods(&mut client_clone).await {
                 Ok(response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&response).unwrap(),
+                        serde_json::to_string(&response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -655,9 +743,16 @@ impl Server {
         let lock = self.runtime_client.lock().await;
         if let Some(client) = &*lock {
             let request = crate::api::runtime::v1::ListContainersRequest { filter: None };
-            let response = client.clone().list_containers(request).await.unwrap();
+            let response = match client.clone().list_containers(request).await {
+                Ok(response) => response.into_inner(),
+                Err(error) => {
+                    return Ok(CallToolResult::error(vec![Content::text(format!(
+                        "Failed to list containers: {error}"
+                    ))]))
+                }
+            };
             return Ok(CallToolResult::success(vec![Content::text(
-                serde_json::to_string(&response.into_inner()).unwrap(),
+                serde_json::to_string(&response).map_err(json_error)?,
             )]));
         }
         Ok(CallToolResult::error(vec![Content::text(
@@ -675,7 +770,7 @@ impl Server {
             match crate::cri::image::list_images(&mut client_clone).await {
                 Ok(response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&response).unwrap(),
+                        serde_json::to_string(&response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -701,7 +796,7 @@ impl Server {
             match crate::cri::image::image_fs_info(&mut client_clone).await {
                 Ok(response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&response).unwrap(),
+                        serde_json::to_string(&response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -745,7 +840,7 @@ impl Server {
                         "pod_config": pod_config
                     });
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&create_pod_result).unwrap(),
+                        serde_json::to_string(&create_pod_result).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -1121,7 +1216,7 @@ impl Server {
             match crate::cri::container::container_stats(&mut client_clone, container_id).await {
                 Ok(response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&response).unwrap(),
+                        serde_json::to_string(&response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -1149,7 +1244,7 @@ impl Server {
             match crate::cri::pod::pod_stats(&mut client_clone, pod_id).await {
                 Ok(response) => {
                     return Ok(CallToolResult::success(vec![Content::text(
-                        serde_json::to_string(&response).unwrap(),
+                        serde_json::to_string(&response).map_err(json_error)?,
                     )]));
                 }
                 Err(e) => {
@@ -1194,6 +1289,7 @@ impl ServerHandler for Server {
                 Some("Check if containerd is running"),
                 Some(vec![PromptArgument {
                     name: "message".to_string(),
+                    title: None,
                     description: Some("A message to put in the prompt".to_string()),
                     required: Some(true),
                 }]),
